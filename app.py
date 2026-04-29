@@ -69,25 +69,112 @@ NOMBRES_CAT = {
 # LECTURA DE ARCHIVOS
 # ════════════════════════════════════════════════════════════════════════════
 
+def _parsear_importe_arg(s):
+    """Convierte '228.399,00' o '-2.949,45' (formato argentino) a float."""
+    if pd.isna(s):
+        return None
+    s = str(s).strip()
+    if s == '' or s.lower() == 'nan':
+        return None
+    # Formato argentino: punto miles + coma decimal
+    s = s.replace('.', '').replace(',', '.')
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def _detectar_formato(file_bytes):
+    """Detecta si es xlsx real, xls binario antiguo, o TSV/HTML disfrazado de xls."""
+    # XLSX real (zip que empieza con PK)
+    if file_bytes[:2] == b'PK':
+        return 'xlsx'
+    # XLS binario antiguo
+    if file_bytes[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
+        return 'xls_binario'
+    # HTML disfrazado
+    head = file_bytes[:200].lower()
+    if b'<html' in head or b'<table' in head or b'<!doctype' in head:
+        return 'html'
+    # Si nada de lo anterior, asumimos texto plano (TSV/CSV)
+    return 'tsv'
+
+
 def leer_extracto_banco(file_bytes):
+    """
+    Lee el extracto del banco. Soporta tres formatos:
+    1. Excel real (.xlsx) con headers en cualquier fila
+    2. Archivo .xls binario antiguo
+    3. Archivo .xls "falso" que es en realidad TSV (formato Santander Argentina online)
+    """
+    formato = _detectar_formato(file_bytes)
+
+    # ── Formato TSV (caso típico Santander descarga rápida) ──
+    if formato == 'tsv':
+        # Probar varios encodings y números de filas a saltar
+        for encoding in ['ISO-8859-1', 'utf-8', 'latin-1', 'cp1252']:
+            for skip in range(0, 10):
+                try:
+                    df = pd.read_csv(
+                        io.BytesIO(file_bytes),
+                        sep='\t', encoding=encoding, skiprows=skip,
+                        engine='python', on_bad_lines='skip'
+                    )
+                    df.columns = [str(c).strip() for c in df.columns]
+                    if 'Fecha' in df.columns and 'Importe' in df.columns:
+                        # Parsear importe formato argentino
+                        df['Importe'] = df['Importe'].apply(_parsear_importe_arg)
+                        # Parsear fecha (formato D/M/YYYY o DD/MM/YYYY)
+                        df['Fecha'] = pd.to_datetime(df['Fecha'], dayfirst=True, errors='coerce')
+                        df = df[df['Fecha'].notna() & df['Importe'].notna()].copy()
+                        if 'Concepto' in df.columns:
+                            df['Concepto'] = df['Concepto'].astype(str).str.strip()
+                        else:
+                            df['Concepto'] = ''
+                        return df[['Fecha', 'Concepto', 'Importe']].reset_index(drop=True)
+                except Exception:
+                    continue
+        raise ValueError(
+            "El archivo parece ser TSV/CSV pero no se pudieron encontrar las columnas "
+            "'Fecha' e 'Importe'. Verificá que el archivo descargado del banco esté completo."
+        )
+
+    # ── Formato HTML disfrazado ──
+    if formato == 'html':
+        try:
+            tables = pd.read_html(io.BytesIO(file_bytes), encoding='ISO-8859-1', decimal=',', thousands='.')
+            for df in tables:
+                df.columns = [str(c).strip() for c in df.columns]
+                if 'Fecha' in df.columns and 'Importe' in df.columns:
+                    df['Importe'] = pd.to_numeric(df['Importe'], errors='coerce')
+                    df['Fecha'] = pd.to_datetime(df['Fecha'], dayfirst=True, errors='coerce')
+                    df = df[df['Fecha'].notna() & df['Importe'].notna()].copy()
+                    df['Concepto'] = df.get('Concepto', '').astype(str).str.strip()
+                    return df[['Fecha', 'Concepto', 'Importe']].reset_index(drop=True)
+        except Exception as e:
+            raise ValueError(f"No se pudo leer el archivo HTML del banco: {e}")
+        raise ValueError("No se encontraron columnas 'Fecha' e 'Importe' en el HTML")
+
+    # ── Formato Excel (xlsx o xls binario) ──
     for header_row in range(0, 15):
         try:
             df = pd.read_excel(io.BytesIO(file_bytes), header=header_row)
             df.columns = [str(c).strip() for c in df.columns]
             if 'Fecha' in df.columns and 'Importe' in df.columns:
-                break
+                df = df[df['Fecha'].notna()].copy()
+                df['Fecha'] = pd.to_datetime(df['Fecha'], errors='coerce')
+                df = df[df['Fecha'].notna()].copy()
+                df['Importe'] = pd.to_numeric(df['Importe'], errors='coerce')
+                df = df[df['Importe'].notna()].copy()
+                df['Concepto'] = df['Concepto'].astype(str).str.strip() if 'Concepto' in df.columns else ''
+                return df[['Fecha', 'Concepto', 'Importe']].reset_index(drop=True)
         except Exception:
             continue
-    else:
-        raise ValueError("No se encontraron columnas 'Fecha' e 'Importe' en el extracto bancario")
 
-    df = df[df['Fecha'].notna()].copy()
-    df['Fecha'] = pd.to_datetime(df['Fecha'], errors='coerce')
-    df = df[df['Fecha'].notna()].copy()
-    df['Importe'] = pd.to_numeric(df['Importe'], errors='coerce')
-    df = df[df['Importe'].notna()].copy()
-    df['Concepto'] = df['Concepto'].astype(str).str.strip() if 'Concepto' in df.columns else ''
-    return df[['Fecha', 'Concepto', 'Importe']].reset_index(drop=True)
+    raise ValueError(
+        "No se encontraron columnas 'Fecha' e 'Importe' en el extracto bancario. "
+        "Formatos soportados: .xlsx, .xls, archivos TSV con extensión .xls."
+    )
 
 
 def leer_balance_sistema(file_bytes):
